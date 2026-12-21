@@ -30,6 +30,7 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.withContext
+import com.prabincode.vajrafs.data.shizuku.ShizukuBridge
 import com.prabincode.vajrafs.util.fileNameError
 
 /**
@@ -180,30 +181,48 @@ class FileSystemRepository(private val context: Context) {
         sortOption: SortOption = SortOption()
     ): List<FileItem> = withContext(Dispatchers.IO) {
         val dir = File(path)
-        if (!dir.exists() || !dir.isDirectory) {
-            return@withContext emptyList()
+        val useShizuku = ShizukuBridge.isRestrictedPath(path) && ShizukuBridge.isEnabledAndReady(context)
+        val rawItems: List<FileItem> = if (useShizuku) {
+            ShizukuBridge.listDirectory(context, path)
+                ?: run {
+                    if (!dir.exists() || !dir.isDirectory) return@withContext emptyList()
+                    val rawFiles = dir.listFiles()
+                        ?: throw SecurityException("Permission denied: Enable Shizuku access in Settings to browse this folder")
+                    rawFiles.map { FileItem.fromFile(it) }
+                }
+        } else {
+            if (!dir.exists() || !dir.isDirectory) {
+                return@withContext emptyList()
+            }
+            val rawFiles = dir.listFiles()
+                ?: ShizukuBridge.listDirectory(context, path)
+                ?: throw SecurityException("Permission denied: Android restricts direct access to this folder")
+            if (rawFiles is Array<*>) {
+                @Suppress("UNCHECKED_CAST")
+                (rawFiles as Array<File>).map { FileItem.fromFile(it) }
+            } else {
+                @Suppress("UNCHECKED_CAST")
+                rawFiles as List<FileItem>
+            }
         }
-
-        val rawFiles = dir.listFiles()
-            ?: throw SecurityException("Permission denied: Android restricts direct access to this folder")
 
         val prefs = context.getSharedPreferences("vajrafs_prefs", Context.MODE_PRIVATE)
         val showNomedia = prefs.getBoolean("show_nomedia_files", false)
 
-        val filtered = rawFiles.filter { file ->
-            if (file.name == ".nomedia" && !showNomedia) {
+        val filtered = rawItems.filter { item ->
+            if (item.name == ".nomedia" && !showNomedia) {
                 return@filter false
             }
             // Hide folders marked with .nomedia when .nomedia files are turned off
-            if (!showNomedia && file.isDirectory && File(file, ".nomedia").exists()) {
+            if (!showNomedia && item.isDirectory && !useShizuku && File(item.file, ".nomedia").exists()) {
                 return@filter false
             }
-            if (!sortOption.showHiddenFiles && (file.isHidden || file.name.startsWith("."))) {
+            if (!sortOption.showHiddenFiles && (item.isHidden || item.name.startsWith("."))) {
                 false
             } else {
                 true
             }
-        }.map { FileItem.fromFile(it) }
+        }
 
         filtered.sortedWith { a, b ->
             if (sortOption.foldersFirst) {
@@ -360,6 +379,10 @@ class FileSystemRepository(private val context: Context) {
     ): Result<File> = withContext(Dispatchers.IO) {
         try {
             if (!source.exists()) {
+                if (ShizukuBridge.isRestrictedPath(source.absolutePath) || ShizukuBridge.isRestrictedPath(destination.absolutePath)) {
+                    val ok = ShizukuBridge.copyFile(context, source.absolutePath, destination.absolutePath)
+                    if (ok == true) return@withContext Result.success(destination)
+                }
                 return@withContext Result.failure(IllegalArgumentException("Source does not exist"))
             }
 
@@ -405,6 +428,14 @@ class FileSystemRepository(private val context: Context) {
     suspend fun moveFile(source: File, destination: File): Result<File> = withContext(Dispatchers.IO) {
         try {
             val oldPath = source.absolutePath
+            if (ShizukuBridge.isRestrictedPath(oldPath) || ShizukuBridge.isRestrictedPath(destination.absolutePath)) {
+                val moved = ShizukuBridge.moveFile(context, oldPath, destination.absolutePath)
+                if (moved == true) {
+                    notifyMediaScanner(oldPath)
+                    notifyMediaScanner(destination.absolutePath)
+                    return@withContext Result.success(destination)
+                }
+            }
             if (source.renameTo(destination)) {
                 notifyMediaScanner(oldPath)
                 notifyMediaScanner(destination.absolutePath)
@@ -441,6 +472,12 @@ class FileSystemRepository(private val context: Context) {
                 } else if (target.exists()) {
                     errors.add("${item.name}: Target already exists")
                 } else if (item.file.renameTo(target)) {
+                    notifyMediaScanner(item.file.absolutePath)
+                    notifyMediaScanner(target.absolutePath)
+                    successCount++
+                } else if (ShizukuBridge.isRestrictedPath(item.file.absolutePath) &&
+                    ShizukuBridge.moveFile(context, item.file.absolutePath, target.absolutePath) == true
+                ) {
                     notifyMediaScanner(item.file.absolutePath)
                     notifyMediaScanner(target.absolutePath)
                     successCount++
@@ -541,6 +578,11 @@ class FileSystemRepository(private val context: Context) {
             if (newFolder.mkdirs()) {
                 notifyMediaScanner(newFolder.absolutePath)
                 Result.success(newFolder)
+            } else if (ShizukuBridge.isRestrictedPath(parentPath) &&
+                ShizukuBridge.createFolder(context, parentPath, folderName) == true
+            ) {
+                notifyMediaScanner(newFolder.absolutePath)
+                Result.success(newFolder)
             } else {
                 Result.failure(Exception("Could not create directory $folderName"))
             }
@@ -557,6 +599,11 @@ class FileSystemRepository(private val context: Context) {
                 return@withContext Result.failure(FileAlreadyExistsException(newFile))
             }
             if (newFile.createNewFile()) {
+                notifyMediaScanner(newFile.absolutePath)
+                Result.success(newFile)
+            } else if (ShizukuBridge.isRestrictedPath(parentPath) &&
+                ShizukuBridge.createFile(context, parentPath, fileName) == true
+            ) {
                 notifyMediaScanner(newFile.absolutePath)
                 Result.success(newFile)
             } else {

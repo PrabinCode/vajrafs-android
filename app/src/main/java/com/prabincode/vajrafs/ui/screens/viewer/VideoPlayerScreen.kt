@@ -25,6 +25,8 @@ import android.view.ViewGroup
 import android.view.WindowManager
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.annotation.OptIn
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
@@ -33,6 +35,7 @@ import androidx.compose.animation.*
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectDragGestures
@@ -72,11 +75,14 @@ import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.Player
+import androidx.media3.common.TrackSelectionOverride
+import androidx.media3.common.Tracks
 import androidx.media3.common.VideoSize
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.SeekParameters
 import androidx.media3.ui.AspectRatioFrameLayout
+import androidx.media3.ui.CaptionStyleCompat
 import androidx.media3.ui.PlayerView
 import com.prabincode.vajrafs.util.ImmersiveMode
 import com.prabincode.vajrafs.util.formatFileSize
@@ -212,6 +218,17 @@ fun VideoPlayerScreen(
     // Sheets & Dialogs
     var showSpeedDialog by remember { mutableStateOf(false) }
     var showSpecsDialog by remember { mutableStateOf(false) }
+    var showSubtitleDialog by remember { mutableStateOf(false) }
+
+    // Subtitle state
+    val prefs = remember { context.getSharedPreferences("vajrafs_prefs", Context.MODE_PRIVATE) }
+    var subtitleTracks by remember { mutableStateOf<List<SubtitleTrackOption>>(emptyList()) }
+    var subtitlesDisabled by remember { mutableStateOf(false) }
+    var manualSubtitles by remember { mutableStateOf<List<MediaItem.SubtitleConfiguration>>(emptyList()) }
+    var subtitleTextSize by remember {
+        mutableStateOf(SubtitleTextSize.fromName(prefs.getString("video_subtitle_size", null)))
+    }
+    var pendingAutoSelectManualLabel by remember { mutableStateOf<String?>(null) }
 
     // Initial brightness extraction
     val initialBrightness = remember {
@@ -234,11 +251,35 @@ fun VideoPlayerScreen(
     val resumeStore = remember { VideoResumeStore(context) }
 
     // Starts at the saved position directly, so the video doesn't visibly jump after loading
-    fun loadVideo(player: ExoPlayer, file: File) {
-        val resumeAt = resumeStore.get(file)
-        resumedFrom = resumeAt
-        val item = MediaItem.fromUri(Uri.fromFile(file))
+    fun loadVideo(
+        player: ExoPlayer,
+        file: File,
+        extraSubtitles: List<MediaItem.SubtitleConfiguration> = emptyList(),
+        preservePositionMs: Long? = null,
+        preservePlayWhenReady: Boolean? = null
+    ) {
+        val resumeAt = preservePositionMs ?: resumeStore.get(file)
+        if (preservePositionMs == null) {
+            resumedFrom = resumeAt
+        }
+        val sidecarConfigs = findSidecarSubtitles(file).mapNotNull { subFile ->
+            val mime = subtitleMimeType(subFile.name) ?: return@mapNotNull null
+            buildSubtitleConfiguration(
+                uri = Uri.fromFile(subFile),
+                label = sidecarSubtitleLabel(file, subFile),
+                mimeType = mime
+            )
+        }
+        val allSubtitles = sidecarConfigs + extraSubtitles
+        val itemBuilder = MediaItem.Builder().setUri(Uri.fromFile(file))
+        if (allSubtitles.isNotEmpty()) {
+            itemBuilder.setSubtitleConfigurations(allSubtitles)
+        }
+        val item = itemBuilder.build()
         if (resumeAt != null) player.setMediaItem(item, resumeAt) else player.setMediaItem(item)
+        if (preservePlayWhenReady != null) {
+            player.playWhenReady = preservePlayWhenReady
+        }
         player.prepare()
     }
 
@@ -334,11 +375,81 @@ fun VideoPlayerScreen(
         seekStreakTick++
     }
 
+    // Subtitle track selection helpers
+    fun disableSubtitles() {
+        subtitlesDisabled = true
+        exoPlayer.trackSelectionParameters = exoPlayer.trackSelectionParameters
+            .buildUpon()
+            .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true)
+            .clearOverridesOfType(C.TRACK_TYPE_TEXT)
+            .build()
+    }
+
+    fun selectSubtitleTrack(option: SubtitleTrackOption) {
+        subtitlesDisabled = false
+        exoPlayer.trackSelectionParameters = exoPlayer.trackSelectionParameters
+            .buildUpon()
+            .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
+            .setOverrideForType(TrackSelectionOverride(option.mediaTrackGroup, option.trackIndex))
+            .build()
+    }
+
+    // Manual external subtitle file picker
+    val subtitlePickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            try {
+                context.contentResolver.takePersistableUriPermission(
+                    uri,
+                    android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION
+                )
+            } catch (_: Exception) {
+                // Some providers don't support persistable grants; transient access still works
+            }
+            val displayName = resolveDisplayName(context, uri)
+            val mime = subtitleMimeType(displayName)
+                ?: context.contentResolver.getType(uri)?.takeIf {
+                    it.startsWith("text/") || it.contains("subrip") || it.contains("ttml")
+                }
+                ?: androidx.media3.common.MimeTypes.APPLICATION_SUBRIP
+
+            val config = buildSubtitleConfiguration(
+                uri = uri,
+                label = displayName,
+                mimeType = mime,
+                isDefault = true
+            )
+            val updated = manualSubtitles.filterNot { it.uri == uri } + config
+            manualSubtitles = updated
+            pendingAutoSelectManualLabel = displayName
+            subtitlesDisabled = false
+            val pos = exoPlayer.currentPosition.coerceAtLeast(0L)
+            val wasPlaying = exoPlayer.playWhenReady
+            exoPlayer.trackSelectionParameters = exoPlayer.trackSelectionParameters
+                .buildUpon()
+                .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
+                .clearOverridesOfType(C.TRACK_TYPE_TEXT)
+                .build()
+            loadVideo(
+                player = exoPlayer,
+                file = currentFile,
+                extraSubtitles = updated,
+                preservePositionMs = pos,
+                preservePlayWhenReady = wasPlaying
+            )
+            Toast.makeText(context, "Loaded subtitle: $displayName", Toast.LENGTH_SHORT).show()
+        }
+    }
+
     // Switch video track helper
     fun playVideoAtIndex(index: Int) {
         if (index in folderVideos.indices) {
             saveResumePosition(currentFile)
             currentVideoIndex = index
+            manualSubtitles = emptyList()
+            subtitleTracks = emptyList()
+            pendingAutoSelectManualLabel = null
             loadVideo(exoPlayer, folderVideos[index])
             exoPlayer.play()
             zoomScale = 1f
@@ -442,6 +553,19 @@ fun VideoPlayerScreen(
             override fun onVideoSizeChanged(videoSize: VideoSize) {
                 videoWidth = videoSize.width
                 videoHeight = videoSize.height
+            }
+
+            override fun onTracksChanged(tracks: Tracks) {
+                val options = extractSubtitleTrackOptions(tracks)
+                subtitleTracks = options
+                val pendingLabel = pendingAutoSelectManualLabel
+                if (pendingLabel != null) {
+                    val match = options.firstOrNull { it.label.contains(pendingLabel, ignoreCase = true) }
+                    if (match != null) {
+                        pendingAutoSelectManualLabel = null
+                        selectSubtitleTrack(match)
+                    }
+                }
             }
         }
         exoPlayer.addListener(listener)
@@ -561,6 +685,22 @@ fun VideoPlayerScreen(
                     this.player = exoPlayer
                     useController = false
                     resizeMode = aspectMode.resizeMode
+                    subtitleView?.apply {
+                        setStyle(
+                            CaptionStyleCompat(
+                                android.graphics.Color.WHITE,
+                                android.graphics.Color.argb(150, 0, 0, 0),
+                                android.graphics.Color.TRANSPARENT,
+                                CaptionStyleCompat.EDGE_TYPE_DROP_SHADOW,
+                                android.graphics.Color.BLACK,
+                                null
+                            )
+                        )
+                        setApplyEmbeddedStyles(false)
+                        setApplyEmbeddedFontSizes(false)
+                        setFractionalTextSize(subtitleTextSize.scale)
+                        setBottomPaddingFraction(if (showControls && !isLocked) 0.18f else 0.08f)
+                    }
                     layoutParams = ViewGroup.LayoutParams(
                         ViewGroup.LayoutParams.MATCH_PARENT,
                         ViewGroup.LayoutParams.MATCH_PARENT
@@ -572,6 +712,10 @@ fun VideoPlayerScreen(
                 playerView.resizeMode = aspectMode.resizeMode
                 // ExoPlayer doesn't hold the screen awake by itself; without this the display times out mid-video
                 playerView.keepScreenOn = isPlaying
+                playerView.subtitleView?.apply {
+                    setFractionalTextSize(subtitleTextSize.scale)
+                    setBottomPaddingFraction(if (showControls && !isLocked) 0.18f else 0.08f)
+                }
             },
             modifier = Modifier
                 .fillMaxSize()
@@ -1278,6 +1422,16 @@ fun VideoPlayerScreen(
                         )
                     }
 
+                    // Subtitles Button
+                    val hasActiveSubtitle = !subtitlesDisabled && subtitleTracks.any { it.isSelected }
+                    IconButton(onClick = { showSubtitleDialog = true }) {
+                        Icon(
+                            imageVector = if (hasActiveSubtitle) Icons.Default.ClosedCaption else Icons.Default.ClosedCaptionOff,
+                            contentDescription = "Subtitles",
+                            tint = if (hasActiveSubtitle) Color(0xFF00E5FF) else Color.White
+                        )
+                    }
+
                     // Playback Speed Button
                     TextButton(onClick = { showSpeedDialog = true }) {
                         Text(
@@ -1700,12 +1854,173 @@ fun VideoPlayerScreen(
                     SpecItem(label = "Frame Rate", value = if ((videoFormat?.frameRate ?: 0f) > 0) "${videoFormat?.frameRate?.toInt()} fps" else "Variable")
                     SpecItem(label = "Audio Codec", value = audioFormat?.sampleMimeType ?: "Standard Stream")
                     SpecItem(label = "Audio Channels", value = if ((audioFormat?.channelCount ?: 0) > 0) "${audioFormat?.channelCount} ch (${audioFormat?.sampleRate ?: 0} Hz)" else "Stereo")
+                    val activeSubtitleLabel = if (subtitlesDisabled) {
+                        "Off"
+                    } else {
+                        subtitleTracks.firstOrNull { it.isSelected }?.label ?: if (subtitleTracks.isEmpty()) "None" else "Auto"
+                    }
+                    SpecItem(label = "Subtitles", value = if (subtitleTracks.isEmpty()) "None" else "$activeSubtitleLabel (${subtitleTracks.size})")
                     SpecItem(label = "Storage Path", value = currentFile.absolutePath)
                 }
             },
             confirmButton = {
                 TextButton(onClick = { showSpecsDialog = false }) {
                     Text("Done")
+                }
+            }
+        )
+    }
+
+    // ─── 8. Subtitles Selector Dialog ───
+    if (showSubtitleDialog) {
+        val noTrackSelected = subtitlesDisabled || subtitleTracks.none { it.isSelected }
+        AlertDialog(
+            onDismissRequest = { showSubtitleDialog = false },
+            icon = {
+                Icon(Icons.Default.Subtitles, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
+            },
+            title = {
+                Text("Subtitles", fontWeight = FontWeight.Bold)
+            },
+            text = {
+                Column(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    // Off option
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(if (noTrackSelected) MaterialTheme.colorScheme.primaryContainer else Color.Transparent)
+                            .clickable {
+                                disableSubtitles()
+                                showSubtitleDialog = false
+                            }
+                            .padding(horizontal = 14.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Text(
+                            text = "Off",
+                            fontWeight = if (noTrackSelected) FontWeight.Bold else FontWeight.Normal,
+                            color = if (noTrackSelected) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurface
+                        )
+                        if (noTrackSelected) {
+                            Icon(
+                                imageVector = Icons.Default.Check,
+                                contentDescription = "Selected",
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+                    }
+
+                    if (subtitleTracks.isEmpty()) {
+                        Text(
+                            text = "No embedded or matching subtitle files found.",
+                            fontSize = 12.sp,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 4.dp)
+                        )
+                    } else {
+                        subtitleTracks.forEach { track ->
+                            val selected = !subtitlesDisabled && track.isSelected
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(if (selected) MaterialTheme.colorScheme.primaryContainer else Color.Transparent)
+                                    .clickable {
+                                        selectSubtitleTrack(track)
+                                        showSubtitleDialog = false
+                                    }
+                                    .padding(horizontal = 14.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = track.label,
+                                        fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal,
+                                        color = if (selected) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurface,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    Text(
+                                        text = if (track.isExternal) "External file" else "Embedded track",
+                                        fontSize = 11.sp,
+                                        color = if (selected) {
+                                            MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.75f)
+                                        } else {
+                                            MaterialTheme.colorScheme.onSurfaceVariant
+                                        }
+                                    )
+                                }
+                                if (selected) {
+                                    Icon(
+                                        imageVector = Icons.Default.Check,
+                                        contentDescription = "Selected",
+                                        tint = MaterialTheme.colorScheme.primary,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.height(4.dp))
+                    HorizontalDivider()
+                    Spacer(modifier = Modifier.height(4.dp))
+
+                    // Text Size selector
+                    Text(
+                        text = "Text Size",
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(horizontal = 4.dp)
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        SubtitleTextSize.entries.forEach { sizeOption ->
+                            FilterChip(
+                                selected = subtitleTextSize == sizeOption,
+                                onClick = {
+                                    subtitleTextSize = sizeOption
+                                    prefs.edit().putString("video_subtitle_size", sizeOption.name).apply()
+                                },
+                                label = { Text(sizeOption.label, fontSize = 12.sp) },
+                                modifier = Modifier.weight(1f)
+                            )
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.height(4.dp))
+
+                    // Load external subtitle file
+                    OutlinedButton(
+                        onClick = {
+                            showSubtitleDialog = false
+                            subtitlePickerLauncher.launch(arrayOf("*/*"))
+                        },
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.FileOpen,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text("Load Subtitle File…")
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showSubtitleDialog = false }) {
+                    Text("Close")
                 }
             }
         )

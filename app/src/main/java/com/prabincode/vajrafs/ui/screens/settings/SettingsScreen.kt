@@ -617,6 +617,11 @@ fun SettingsScreen(
                 }
             }
 
+            // Advanced & Power Users (Shizuku on GitHub build; empty on Play build)
+            item {
+                AdvancedSection()
+            }
+
             // About & Help
             item {
                 Text(

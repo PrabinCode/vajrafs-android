@@ -533,19 +533,23 @@ fun ExplorerScreen(
                                     } catch (e: Exception) { }
                                 },
                                 onOpenWithClick = {
-                                    try {
-                                        val uri = FileProvider.getUriForFile(
-                                            context,
-                                            "${context.packageName}.fileprovider",
-                                            item.file
-                                        )
-                                        val mimeType = android.webkit.MimeTypeMap.getSingleton().getMimeTypeFromExtension(item.extension.lowercase()) ?: "*/*"
-                                        val viewIntent = Intent(Intent.ACTION_VIEW).apply {
-                                            setDataAndType(uri, mimeType)
-                                            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                                        }
-                                        context.startActivity(Intent.createChooser(viewIntent, "Open ${item.name} with"))
-                                    } catch (e: Exception) { }
+                                    if (com.prabincode.vajrafs.util.ApkInstaller.isApkFile(item.file)) {
+                                        com.prabincode.vajrafs.util.ApkInstaller.handleApkOpen(context, item.file)
+                                    } else {
+                                        try {
+                                            val uri = FileProvider.getUriForFile(
+                                                context,
+                                                "${context.packageName}.fileprovider",
+                                                item.file
+                                            )
+                                            val mimeType = com.prabincode.vajrafs.util.ApkInstaller.resolveOpenWithMime(item.file)
+                                            val viewIntent = Intent(Intent.ACTION_VIEW).apply {
+                                                setDataAndType(uri, mimeType)
+                                                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                            }
+                                            context.startActivity(Intent.createChooser(viewIntent, "Open ${item.name} with"))
+                                        } catch (_: Exception) { }
+                                    }
                                 }
                             )
                         }

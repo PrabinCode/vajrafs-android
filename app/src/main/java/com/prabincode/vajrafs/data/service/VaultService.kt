@@ -114,7 +114,26 @@ class VaultService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        // Start foreground immediately on every command to prevent ForegroundServiceDidNotStartInTimeException
+        val initialNotif = buildProgressNotification(
+            title = "Safe Vault",
+            message = "Preparing task...",
+            percent = 0,
+            isIndeterminate = true
+        )
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                startForeground(NOTIFICATION_ID, initialNotif, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
+            } else {
+                startForeground(NOTIFICATION_ID, initialNotif)
+            }
+        } catch (_: Exception) {
+            stopSelf()
+            return START_NOT_STICKY
+        }
+
         if (intent == null) {
+            stopForeground(STOP_FOREGROUND_REMOVE)
             stopSelf()
             return START_NOT_STICKY
         }
@@ -125,19 +144,6 @@ class VaultService : Service() {
             stopForeground(STOP_FOREGROUND_REMOVE)
             stopSelf()
             return START_NOT_STICKY
-        }
-
-        // Start foreground immediately to adhere to Android 8+ ANR prevention
-        val initialNotif = buildProgressNotification(
-            title = "Safe Vault",
-            message = "Preparing task...",
-            percent = 0,
-            isIndeterminate = true
-        )
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            startForeground(NOTIFICATION_ID, initialNotif, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
-        } else {
-            startForeground(NOTIFICATION_ID, initialNotif)
         }
 
         when (intent.action) {
@@ -157,6 +163,7 @@ class VaultService : Service() {
                 handleImport(uris)
             }
             else -> {
+                stopForeground(STOP_FOREGROUND_REMOVE)
                 stopSelf()
             }
         }

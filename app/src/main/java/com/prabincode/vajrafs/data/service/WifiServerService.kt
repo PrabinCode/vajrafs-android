@@ -120,10 +120,11 @@ class WifiServerService : Service() {
     private fun observeServerState() {
         serviceScope.launch {
             LocalWifiServer.serverState.collect { state ->
+                if (!isForegroundStarted) return@collect
                 if (!state.isRunning) {
                     stopForeground(STOP_FOREGROUND_REMOVE)
                     stopSelf()
-                } else if (isForegroundStarted) {
+                } else {
                     val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
                     nm.notify(NOTIFICATION_ID, buildNotification(state))
                 }

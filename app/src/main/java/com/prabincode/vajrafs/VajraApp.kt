@@ -57,6 +57,8 @@ class VajraApp : Application(), ImageLoaderFactory {
         vaultRepository.clearTempDecryptedFiles()
         // Clean any lingering external opened cache files on startup
         com.prabincode.vajrafs.util.ExternalFileResolver.cleanExternalCache(this)
+        // Initialize Shizuku listeners (no-op on Play flavor)
+        com.prabincode.vajrafs.data.shizuku.ShizukuBridge.init(this)
     }
 
     companion object {

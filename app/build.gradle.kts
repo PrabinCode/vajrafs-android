@@ -15,8 +15,8 @@ android {
         applicationId = "com.prabincode.vajrafs"
         minSdk = 26
         targetSdk = 36
-        versionCode = 15
-        versionName = "2.2.3"
+        versionCode = 16
+        versionName = "2.3.0"
         setProperty("archivesBaseName", "prabincode-vajrafs-v$versionName")
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
@@ -85,6 +85,7 @@ android {
     }
     buildFeatures {
         compose = true
+        aidl = true
     }
     packaging {
         resources {
@@ -142,6 +143,10 @@ dependencies {
 
     // EXIF Interface
     implementation(libs.androidx.exifinterface)
+
+    // Shizuku (GitHub sideload flavor only)
+    "githubImplementation"(libs.shizuku.api)
+    "githubImplementation"(libs.shizuku.provider)
     
     // Testing
     testImplementation("junit:junit:4.13.2")

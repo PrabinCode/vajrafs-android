@@ -74,11 +74,20 @@ class ExplorerViewModel(
     init {
         val prefs = VajraApp.instance.getSharedPreferences("vajrafs_prefs", Context.MODE_PRIVATE)
         val defaultShowHidden = prefs.getBoolean("show_hidden_files", false)
-        val volumes = fileSystemRepository.getStorageVolumes()
         _uiState.value = _uiState.value.copy(
-            storageVolumes = volumes,
             sortOption = _uiState.value.sortOption.copy(showHiddenFiles = defaultShowHidden)
         )
+
+        // Load storage volumes off the main thread to avoid blocking Binder IPC ANRs
+        viewModelScope.launch(Dispatchers.IO) {
+            val volumes = fileSystemRepository.getStorageVolumes()
+            val currentPath = _uiState.value.currentPath
+            val matchedVolumeName = volumes.find { it.path == currentPath }?.name
+            _uiState.value = _uiState.value.copy(
+                storageVolumes = volumes,
+                title = if (!_uiState.value.isCategoryMode && matchedVolumeName != null) matchedVolumeName else _uiState.value.title
+            )
+        }
 
         viewModelScope.launch {
             tagRepository.getAllTags().collectLatest { tags ->

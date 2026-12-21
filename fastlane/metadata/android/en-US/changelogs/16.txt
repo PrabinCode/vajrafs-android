@@ -1,0 +1,6 @@
+VajraFS 2.3.0
+- Added subtitle support to the built-in video player (embedded tracks, auto-detected .srt/.vtt/.ass/.ssa/.ttml files, and manual subtitle file picker)
+- Added subtitle text size options and cleaner positioning above playback controls
+- Fixed ANR when opening storage volumes in Explorer by loading volume stats in the background
+- Fixed biometric prompt crash on Android 9/10 when unlocking Safe Vault
+- Improved foreground service startup reliability and edge-to-edge display handling

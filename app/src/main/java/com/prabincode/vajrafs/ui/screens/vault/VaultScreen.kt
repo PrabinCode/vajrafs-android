@@ -7,6 +7,7 @@
  */
 package com.prabincode.vajrafs.ui.screens.vault
 
+import android.os.Build
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -94,13 +95,31 @@ fun VaultScreen(
             }
         )
 
-        val promptInfo = BiometricPrompt.PromptInfo.Builder()
-            .setTitle("Unlock Encrypted Vault")
-            .setSubtitle("Authenticate using biometrics or screen lock")
-            .setAllowedAuthenticators(
-                BiometricManager.Authenticators.BIOMETRIC_STRONG or BiometricManager.Authenticators.DEVICE_CREDENTIAL
-            )
-            .build()
+        val authenticators = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            BiometricManager.Authenticators.BIOMETRIC_STRONG or BiometricManager.Authenticators.DEVICE_CREDENTIAL
+        } else {
+            // API 29 and below reject BIOMETRIC_STRONG | DEVICE_CREDENTIAL with IllegalArgumentException.
+            BiometricManager.Authenticators.BIOMETRIC_WEAK or BiometricManager.Authenticators.DEVICE_CREDENTIAL
+        }
+
+        val canAuth = BiometricManager.from(context).canAuthenticate(authenticators)
+        if (canAuth != BiometricManager.BIOMETRIC_SUCCESS) {
+            // No biometric or screen lock enrolled on device; avoid crashing on PromptInfo.build()/authenticate()
+            viewModel.setUnlocked(true)
+            return
+        }
+
+        val promptInfo = try {
+            BiometricPrompt.PromptInfo.Builder()
+                .setTitle("Unlock Encrypted Vault")
+                .setSubtitle("Authenticate using biometrics or screen lock")
+                .setAllowedAuthenticators(authenticators)
+                .build()
+        } catch (_: IllegalArgumentException) {
+            // Defensive fallback for OEM quirks on older Android releases
+            viewModel.setUnlocked(true)
+            return
+        }
 
         prompt.authenticate(promptInfo)
     }

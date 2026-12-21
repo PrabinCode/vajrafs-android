@@ -150,55 +150,9 @@ fun AppNavGraph(
             return
         }
 
-        // 6. APK Files -> Package Installer (GitHub build only; the Play build cannot install apps)
-        val apkExtensions = setOf("apk", "apks", "xapk")
-        if (apkExtensions.contains(ext) || mime == "application/vnd.android.package-archive") {
-            if (!Distribution.CAN_INSTALL_APKS) {
-                // Play build: never hand APKs to the package installer. Offer a generic "Open with"
-                // as application/octet-stream, which installers don't register for, so the user can
-                // pick an APK analyzer, archive app, cloud uploader, etc.
-                try {
-                    val apkUri = FileProvider.getUriForFile(
-                        context,
-                        "${context.packageName}.fileprovider",
-                        file
-                    )
-                    val openIntent = Intent(Intent.ACTION_VIEW).apply {
-                        setDataAndType(apkUri, "application/octet-stream")
-                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                    }
-                    context.startActivity(Intent.createChooser(openIntent, "Open with"))
-                } catch (_: Exception) {
-                    Toast.makeText(context, "No app found to open this file", Toast.LENGTH_SHORT).show()
-                }
-                return
-            }
-            try {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !context.packageManager.canRequestPackageInstalls()) {
-                    try {
-                        val manageIntent = Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES).apply {
-                            data = Uri.parse("package:${context.packageName}")
-                        }
-                        context.startActivity(manageIntent)
-                        Toast.makeText(context, "Please allow VajraFS to install unknown apps, then tap the file again", Toast.LENGTH_LONG).show()
-                        return
-                    } catch (_: Exception) {}
-                }
-
-                val apkUri = FileProvider.getUriForFile(
-                    context,
-                    "${context.packageName}.fileprovider",
-                    file
-                )
-                val installIntent = Intent(Intent.ACTION_VIEW).apply {
-                    setDataAndType(apkUri, "application/vnd.android.package-archive")
-                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                }
-                context.startActivity(installIntent)
-            } catch (e: Exception) {
-                Toast.makeText(context, "Cannot install APK: ${e.message}", Toast.LENGTH_SHORT).show()
-            }
+        // 6. APK Files -> Flavor-aware handler (Package Installer on GitHub, generic chooser on Play)
+        if (com.prabincode.vajrafs.util.ApkInstaller.isApkFile(file, mime)) {
+            com.prabincode.vajrafs.util.ApkInstaller.handleApkOpen(context, file)
             return
         }
 
